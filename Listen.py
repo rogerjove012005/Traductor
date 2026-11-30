@@ -81,20 +81,29 @@ def abrir_micro(salida: queue.Queue[np.ndarray]) -> sd.InputStream:
 def tono(muestras: np.ndarray):
     if len(muestras) < 3200:
         return None
-    senal = muestras[-8000:].astype("float32")
-    senal -= senal.mean()
-    if np.max(np.abs(senal)) < 400:
+    senal = muestras.astype("float32")
+    n = len(senal) // 320
+    bloques = senal[: n * 320].reshape(n, 320)
+    ancho = min(15, n)
+    inicio = int(np.argmax(np.convolve(np.sqrt(np.mean(bloques ** 2, axis=1)), np.ones(ancho), mode="valid")))
+    trozo = senal[inicio * 320 : (inicio + ancho) * 320]
+    trozo -= trozo.mean()
+    if np.max(np.abs(trozo)) < 200:
         return None
-    parecido = np.correlate(senal, senal, mode="full")[len(senal) - 1 :]
-    desde, hasta = HZ // 400, HZ // 70
-    zona = parecido[desde:hasta]
-    periodo = desde + int(np.argmax(zona))
-    return None if parecido[periodo] < 0.3 * parecido[0] else HZ / periodo
-def hablante(frecuencia, voces: list) -> int:
-    if frecuencia is None:
-        return 0
+    espectro = np.fft.rfft(trozo, n=len(trozo) * 2)
+    parecido = np.fft.irfft(espectro * np.conjugate(espectro))[: len(trozo)]
+    desde, hasta = HZ // 400, min(HZ // 70, len(parecido) - 1)
+    if parecido[0] <= 0 or hasta <= desde:
+        return None
+    periodo = desde + int(np.argmax(parecido[desde:hasta]))
+    if parecido[periodo] < 0.3 * parecido[0]:
+        return None
+    return float(HZ / periodo)
+def hablante(frecuencia, voces: list) -> int | None:
+    if not frecuencia:
+        return None
     for i, voz in enumerate(voces):
-        if abs(12 * np.log2(frecuencia / voz)) < 4:
+        if abs(12 * np.log2(frecuencia / voz)) < 5:
             voces[i] = voz * 0.85 + frecuencia * 0.15
             return i
     voces.append(frecuencia)
@@ -164,13 +173,13 @@ class Frases:
         if not self.hablando:
             self.pre.append(bloque)
             self.pre = self.pre[-20:]
-            self.altos = self.altos + 1 if rms >= self.alto else 0
-            if self.altos >= 8:
+            self.altos = self.altos + 1 if nivel >= self.alto else max(0, self.altos - 1)
+            if self.altos >= 4:
                 self.hablando, self.bajos, self.actual = True, 0, list(self.pre)
             return None
         self.actual.append(bloque)
         self.bajos = self.bajos + 1 if nivel < self.bajo else 0
-        if self.bajos < 45 and len(self.actual) < HZ // 320 * 20:
+        if self.bajos < 15 and len(self.actual) < 50 * 5:
             return None
         audio = np.concatenate(self.actual)
         self.actual, self.pre, self.hablando, self.altos, self.bajos = [], [], False, 0, 0
@@ -185,7 +194,7 @@ def transcribir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None) 
     if len(muestras) < HZ // 5 or int(np.max(np.abs(muestras))) < 80:
         log.info("Audio vacío o en silencio")
         return "", "", 0.0
-    segmentos, info = modelo.transcribe(muestras.astype("float32") / 32768, language=idioma, vad_filter=True, beam_size=5, condition_on_previous_text=False)
+    segmentos, info = modelo.transcribe(muestras.astype("float32") / 32768, language=idioma, vad_filter=True, vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 300, "speech_pad_ms": 400}, beam_size=3, condition_on_previous_text=False)
     partes = []
     for segmento in segmentos:
         if segmento.no_speech_prob > 0.6 or segmento.avg_logprob < -1.0:
@@ -216,18 +225,22 @@ def vaciar(bloques: queue.Queue[np.ndarray]) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("faster_whisper").setLevel(logging.WARNING)
     origen = pedir("Hablas (en, es, ca, it, auto...): ")
     destino = pedir("Traducir a (en, es, ca, it...): ")
     print("Cargando... Ctrl+C para parar.")
     modelo = cargar_reconocedor()
     idioma = None if origen == "auto" else origen
     voces: list = []
+    quien = 0
     ultimo = ""
     bloques: queue.Queue[np.ndarray] = queue.Queue(maxsize=400)
     with abrir_micro(bloques):
         calibracion = grabar(bloques, 0.5)
         ganancia = ganancia_de(calibracion)
         alto, bajo = umbrales(amplificar(calibracion, ganancia))
+        if ganancia > 1:
+            bajo = max(bajo, alto * 0.9)
         _, rms, db = niveles(calibracion)
         log.info("Fondo %.0f dBFS. Umbral de voz %.0f.", db, alto)
         if ganancia > 1:
@@ -236,11 +249,22 @@ def main() -> None:
             print("El micrófono no recibe señal.")
         print("Habla cuando quieras.")
         frases = Frases(alto, bajo)
+        avisado = False
         while True:
             try:
-                bloque = amplificar(bloques.get(timeout=0.5), ganancia)
+                crudo = bloques.get(timeout=0.5)
             except queue.Empty:
                 continue
+            pico_bloque, _, _ = niveles(crudo)
+            if pico_bloque > 0 and pico_bloque * ganancia > 20000:
+                nueva = 20000 / pico_bloque
+                frases.alto *= nueva / ganancia
+                frases.bajo *= nueva / ganancia
+                ganancia = nueva
+                if not avisado:
+                    log.info("La voz se recortaría. Bajo la ganancia a x%.2f.", ganancia)
+                    avisado = True
+            bloque = amplificar(crudo, ganancia)
             audio = frases.meter(bloque)
             if audio is None:
                 continue
@@ -259,7 +283,10 @@ def main() -> None:
             if texto == ultimo:
                 continue
             ultimo = texto
-            color = COLORES[hablante(tono(audio), voces) % len(COLORES)]
+            voz = hablante(tono(audio), voces)
+            if voz is not None:
+                quien = voz
+            color = COLORES[quien % len(COLORES)]
             print(f"{color}{texto}\033[0m", flush=True)
             try:
                 salida = traducir(texto, origen_real, destino)
@@ -270,7 +297,7 @@ def main() -> None:
             if salida != texto:
                 print(f"{color}{salida}\033[0m", flush=True)
             decir(salida, destino)
-            time.sleep(0.2)
+            time.sleep(0.05)
             vaciar(bloques)
 if __name__ == "__main__":
     try:
