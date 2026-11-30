@@ -1,4 +1,5 @@
 numpy
 sounddevice
-vosk
+faster-whisper
+hf_transfer
 requests
