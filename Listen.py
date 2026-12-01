@@ -8,33 +8,120 @@ from pathlib import Path
 
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 
+import ctranslate2
 import numpy as np
-import requests
+import sentencepiece as spm
 import sounddevice as sd
 from faster_whisper import WhisperModel
+from huggingface_hub import snapshot_download
 
 HZ = 16000
 COLORES = ["\033[96m", "\033[93m", "\033[95m", "\033[92m", "\033[91m", "\033[94m"]
-VOCES = {"es": "Mónica", "ca": "Montse", "it": "Alice", "en": "Samantha", "fr": "Thomas"}
-WEB = requests.Session()
+VOCES = {
+    "ar": "Majed", "bg": "Daria", "bn": "Piya", "ca": "Montse", "cs": "Zuzana", "da": "Sara",
+    "de": "Anna", "el": "Melina", "en": "Samantha", "es": "Mónica", "fi": "Satu", "fr": "Thomas",
+    "he": "Carmit", "hi": "Lekha", "hr": "Lana", "hu": "Tünde", "id": "Damayanti", "it": "Alice",
+    "ja": "Kyoko", "kk": "Aru", "kn": "Soumya", "ko": "Yuna", "lt": "Ona", "ms": "Amira",
+    "nl": "Xander", "no": "Nora", "pl": "Zosia", "pt": "Luciana", "ro": "Ioana", "ru": "Milena",
+    "sk": "Laura", "sl": "Tina", "sv": "Alva", "ta": "Vani", "te": "Geeta", "th": "Kanya",
+    "tr": "Yelda", "uk": "Lesya", "vi": "Linh", "zh": "Tingting",
+}
+NOMBRES = {
+    "ca": "ca", "cat": "ca", "catalan": "ca", "català": "ca",
+    "es": "es", "español": "es", "espanol": "es",
+    "en": "en", "ingles": "en", "inglés": "en",
+    "fr": "fr", "frances": "fr", "francés": "fr",
+    "it": "it", "italiano": "it",
+    "pt": "pt", "por": "pt", "portugues": "pt", "portugués": "pt", "português": "pt",
+    "ru": "ru", "rus": "ru", "ruso": "ru", "rusa": "ru",
+    "de": "de", "aleman": "de", "alemán": "de",
+    "nl": "nl", "holandes": "nl", "holandés": "nl", "neerlandes": "nl", "neerlandés": "nl",
+    "pl": "pl", "polaco": "pl",
+    "ja": "ja", "japones": "ja", "japonés": "ja",
+    "sv": "sv", "sueco": "sv",
+    "da": "da", "danes": "da", "danés": "da",
+    "fi": "fi", "fines": "fi", "finlandes": "fi", "finlandés": "fi",
+    "no": "no", "noruego": "no",
+    "cs": "cs", "checo": "cs",
+    "sk": "sk", "eslovaco": "sk",
+    "hr": "hr", "croata": "hr",
+    "ro": "ro", "rumano": "ro",
+    "hu": "hu", "hungaro": "hu", "húngaro": "hu",
+    "el": "el", "griego": "el",
+    "tr": "tr", "turco": "tr",
+    "uk": "uk", "ucraniano": "uk",
+    "bg": "bg", "bulgaro": "bg", "búlgaro": "bg",
+    "he": "he", "hebreo": "he",
+    "ar": "ar", "arabe": "ar", "árabe": "ar",
+    "hi": "hi", "hindi": "hi",
+    "id": "id", "indonesio": "id",
+    "ms": "ms", "malayo": "ms",
+    "th": "th", "tailandes": "th", "tailandés": "th",
+    "vi": "vi", "vietnamita": "vi",
+    "ko": "ko", "coreano": "ko",
+    "zh": "zh", "chino": "zh",
+    "kn": "kn", "canara": "kn", "canares": "kn", "canarés": "kn",
+    "te": "te", "telugu": "te",
+    "ta": "ta", "tamil": "ta",
+    "bn": "bn", "bengali": "bn", "bengalí": "bn",
+    "sl": "sl", "esloveno": "sl",
+    "lt": "lt", "lituano": "lt",
+    "kk": "kk", "kazajo": "kk",
+}
+PISTAS = {
+    "es": "Conversación en español.", "ca": "Conversa en català.", "en": "Conversation in English.",
+    "it": "Conversazione in italiano.", "fr": "Conversation en français.", "pt": "Conversa em português.",
+    "ru": "Разговор на русском.", "de": "Unterhaltung auf Deutsch.", "nl": "Gesprek in het Nederlands.",
+    "pl": "Rozmowa po polsku.", "ja": "日本語の会話。", "sv": "Samtal på svenska.", "da": "Samtale på dansk.",
+    "fi": "Keskustelu suomeksi.", "no": "Samtale på norsk.", "cs": "Rozhovor v češtině.",
+    "sk": "Rozhovor po slovensky.", "hr": "Razgovor na hrvatskom.", "ro": "Conversație în română.",
+    "hu": "Beszélgetés magyarul.", "el": "Συζήτηση στα ελληνικά.", "tr": "Türkçe konuşma.",
+    "uk": "Розмова українською.", "bg": "Разговор на български.", "he": "שיחה בעברית.",
+    "ar": "محادثة بالعربية.", "hi": "हिंदी में बातचीत।", "id": "Percakapan dalam bahasa Indonesia.",
+    "ms": "Perbualan dalam bahasa Melayu.", "th": "บทสนทนาภาษาไทย", "vi": "Cuộc trò chuyện bằng tiếng Việt.",
+    "ko": "한국어 대화.", "zh": "用中文对话。", "kn": "ಕನ್ನಡದಲ್ಲಿ ಸಂಭಾಷಣೆ.", "te": "తెలుగులో సంభాషణ.",
+    "ta": "தமிழில் உரையாடல்.", "bn": "বাংলায় কথোপকথন।", "sl": "Pogovor v slovenščini.",
+    "lt": "Pokalbis lietuviškai.", "kk": "Қазақша сөйлесу.",
+}
+TRADUCTOR = None
+PIEZAS = None
+NLLB = {
+    "ar": "arb_Arab", "bg": "bul_Cyrl", "bn": "ben_Beng", "ca": "cat_Latn", "cs": "ces_Latn",
+    "da": "dan_Latn", "de": "deu_Latn", "el": "ell_Grek", "en": "eng_Latn", "es": "spa_Latn",
+    "fi": "fin_Latn", "fr": "fra_Latn", "he": "heb_Hebr", "hi": "hin_Deva", "hr": "hrv_Latn",
+    "hu": "hun_Latn", "id": "ind_Latn", "it": "ita_Latn", "ja": "jpn_Jpan", "kk": "kaz_Cyrl",
+    "kn": "kan_Knda", "ko": "kor_Hang", "lt": "lit_Latn", "ms": "zsm_Latn", "nl": "nld_Latn",
+    "no": "nob_Latn", "pl": "pol_Latn", "pt": "por_Latn", "ro": "ron_Latn", "ru": "rus_Cyrl",
+    "sk": "slk_Latn", "sl": "slv_Latn", "sv": "swe_Latn", "ta": "tam_Taml", "te": "tel_Telu",
+    "th": "tha_Thai", "tr": "tur_Latn", "uk": "ukr_Cyrl", "vi": "vie_Latn", "zh": "zho_Hans",
+}
 log = logging.getLogger("traductor")
 ALTURA_VOZ = 220.0
 SUELO_VOZ = 150.0
 
 def pedir(pregunta: str) -> str:
     texto = input(pregunta).strip().lower()
-    if texto in ("ca", "cat", "catalan", "català"):
-        return "ca"
     if texto in ("auto", "automatico", "automático", "detectar"):
         return "auto"
-    return "en" if texto in ("en-us", "en_us") else texto
+    if texto in ("en-us", "en_us"):
+        return "en"
+    return NOMBRES.get(texto, texto)
+def cargar_traductor() -> None:
+    global TRADUCTOR, PIEZAS
+    if TRADUCTOR is not None:
+        return
+    ruta = Path(snapshot_download("Adom4600/nllb-200-distilled-600M-ct2-int8"))
+    PIEZAS = spm.SentencePieceProcessor(model_file=str(ruta / "sentencepiece.bpe.model"))
+    TRADUCTOR = ctranslate2.Translator(str(ruta), device="cpu", compute_type="int8")
 def traducir(texto: str, origen: str, destino: str) -> str:
-    if origen == destino:
+    if origen == destino or not texto:
         return texto
-    r = WEB.get("https://clients5.google.com/translate_a/t", params={"client": "dict-chrome-ex", "sl": origen, "tl": destino, "dt": "t", "q": texto}, timeout=8)
-    r.raise_for_status()
-    trozo = r.json()[0]
-    return trozo if isinstance(trozo, str) else "".join(p[0] for p in trozo if p and p[0])
+    cargar_traductor()
+    fuente, meta = NLLB[origen], NLLB[destino]
+    tokens = [fuente] + PIEZAS.encode(texto, out_type=str) + ["</s>"]
+    resultado = TRADUCTOR.translate_batch([tokens], target_prefix=[[meta]], beam_size=4)
+    limpios = [t for t in resultado[0].hypotheses[0] if t not in (meta, "</s>", "<s>")]
+    return PIEZAS.decode(limpios).strip()
 def a_16k(bloque: np.ndarray, origen: int) -> np.ndarray:
     if origen == HZ or len(bloque) == 0:
         return bloque
@@ -50,6 +137,8 @@ def abrir_micro(salida: queue.Queue[np.ndarray]) -> sd.InputStream:
     log.info("Micrófono: %s", info["name"])
 
     def flujo(velocidad: int) -> sd.InputStream:
+        aviso = {"lleno": False}
+
         def al_llegar(indata, frames, tiempo, estado) -> None:
             if estado:
                 log.warning("Audio: %s", estado)
@@ -58,13 +147,11 @@ def abrir_micro(salida: queue.Queue[np.ndarray]) -> sd.InputStream:
             bloque = np.ascontiguousarray(a_16k(bloque, velocidad), dtype="int16")
             try:
                 salida.put_nowait(bloque)
+                aviso["lleno"] = False
             except queue.Full:
-                log.warning("El proceso va más lento que el micrófono; se descarta audio antiguo")
-                try:
-                    salida.get_nowait()
-                    salida.put_nowait(bloque)
-                except queue.Empty:
-                    pass
+                if not aviso["lleno"]:
+                    log.warning("El proceso va más lento que el micrófono; conservo el principio de la frase")
+                    aviso["lleno"] = True
         muestras = 320 if velocidad == HZ else max(1, int(velocidad * 0.02))
         return sd.InputStream(samplerate=velocidad, channels=1, dtype="int16", blocksize=muestras, callback=al_llegar)
 
@@ -179,22 +266,31 @@ class Frases:
             return None
         self.actual.append(bloque)
         self.bajos = self.bajos + 1 if nivel < self.bajo else 0
-        if self.bajos < 15 and len(self.actual) < 50 * 5:
+        if self.bajos < 25 and len(self.actual) < 50 * 5:
             return None
         audio = np.concatenate(self.actual)
         self.actual, self.pre, self.hablando, self.altos, self.bajos = [], [], False, 0, 0
         return audio
-def cargar_reconocedor() -> WhisperModel:
+def cargar_reconocedor(_idioma: str | None = None) -> WhisperModel:
     try:
-        return WhisperModel("base", device="mps", compute_type="float16")
+        return WhisperModel("medium", device="mps", compute_type="float16")
     except Exception as error:
         log.warning("MPS no disponible (%s). Uso la CPU.", error)
-        return WhisperModel("base", device="cpu", compute_type="int8")
+        return WhisperModel("medium", device="cpu", compute_type="int8")
 def transcribir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None) -> tuple[str, str, float]:
     if len(muestras) < HZ // 5 or int(np.max(np.abs(muestras))) < 80:
         log.info("Audio vacío o en silencio")
         return "", "", 0.0
-    segmentos, info = modelo.transcribe(muestras.astype("float32") / 32768, language=idioma, vad_filter=True, vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 300, "speech_pad_ms": 400}, beam_size=3, condition_on_previous_text=False)
+    texto, detectado, prob, flojo = oir(modelo, muestras, idioma, 1)
+    if flojo:
+        log.info("Poca confianza. Vuelvo a leer la misma frase.")
+        texto, detectado, prob, _ = oir(modelo, muestras, idioma, 5)
+    return texto, detectado, prob
+def oir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None, beam: int) -> tuple[str, str, float, bool]:
+    kwargs = {"language": idioma, "vad_filter": True, "vad_parameters": {"threshold": 0.35, "min_silence_duration_ms": 300, "speech_pad_ms": 400}, "beam_size": beam, "condition_on_previous_text": False}
+    if idioma in PISTAS:
+        kwargs["initial_prompt"] = PISTAS[idioma]
+    segmentos, info = modelo.transcribe(muestras.astype("float32") / 32768, **kwargs)
     partes = []
     for segmento in segmentos:
         if segmento.no_speech_prob > 0.6 or segmento.avg_logprob < -1.0:
@@ -202,7 +298,8 @@ def transcribir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None) 
             continue
         if segmento.text.strip():
             partes.append(segmento.text.strip())
-    return " ".join(partes).strip(), info.language or "", float(info.language_probability or 0)
+    texto = " ".join(partes).strip()
+    return texto, info.language or "", float(info.language_probability or 0), not valido(texto)
 def valido(texto: str) -> bool:
     return sum(c.isalpha() for c in texto) >= 2
 def idioma_fiable(forzado: bool, probabilidad: float) -> bool:
@@ -226,15 +323,18 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("faster_whisper").setLevel(logging.WARNING)
-    origen = pedir("Hablas (en, es, ca, it, auto...): ")
-    destino = pedir("Traducir a (en, es, ca, it...): ")
+    codigos = ", ".join(sorted(VOCES))
+    origen = pedir(f"Hablas ({codigos}, auto...): ")
+    destino = pedir(f"Traducir a ({codigos}...): ")
     print("Cargando... Ctrl+C para parar.")
-    modelo = cargar_reconocedor()
+    modelo = cargar_reconocedor(None if origen == "auto" else origen)
+    log.info("Oído: medium.")
+    cargar_traductor()
     idioma = None if origen == "auto" else origen
     voces: list = []
     quien = 0
     ultimo = ""
-    bloques: queue.Queue[np.ndarray] = queue.Queue(maxsize=400)
+    bloques: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
     with abrir_micro(bloques):
         calibracion = grabar(bloques, 0.5)
         ganancia = ganancia_de(calibracion)
@@ -290,7 +390,7 @@ def main() -> None:
             print(f"{color}{texto}\033[0m", flush=True)
             try:
                 salida = traducir(texto, origen_real, destino)
-            except (requests.RequestException, ValueError, IndexError, KeyError) as error:
+            except (OSError, RuntimeError, ValueError, IndexError, KeyError) as error:
                 log.warning("No se pudo traducir %r: %s", texto, error)
                 print(f"No se pudo traducir: {error}")
                 continue
