@@ -2,6 +2,7 @@ import logging
 import os
 import queue
 import subprocess
+import threading
 import time
 import wave
 from pathlib import Path
@@ -95,6 +96,19 @@ NLLB = {
     "sk": "slk_Latn", "sl": "slv_Latn", "sv": "swe_Latn", "ta": "tam_Taml", "te": "tel_Telu",
     "th": "tha_Thai", "tr": "tur_Latn", "uk": "ukr_Cyrl", "vi": "vie_Latn", "zh": "zho_Hans",
 }
+ORDENES = {
+    "repite": "repite", "otra": "repite", "otra vez": "repite",
+    "cambia": "cambia", "swap": "cambia", "voltea": "cambia",
+    "pausa": "pausa", "calla": "pausa",
+    "sigue": "sigue", "continua": "sigue", "continúa": "sigue",
+    "copia": "copia",
+    "deprisa": "deprisa", "mas rapido": "deprisa", "más rápido": "deprisa",
+    "despacio": "despacio", "mas lento": "despacio", "más lento": "despacio",
+    "mudo": "mudo", "silencio": "mudo", "voz": "voz", "habla": "voz",
+    "original": "original", "oido": "original", "oído": "original",
+    "guarda": "guarda", "ayuda": "ayuda", "help": "ayuda",
+}
+AYUDA = "Órdenes: repite, original, cambia, pausa, sigue, mudo, voz, copia, deprisa, despacio. hablo ca / a es cambia el idioma."
 log = logging.getLogger("traductor")
 ALTURA_VOZ = 220.0
 SUELO_VOZ = 150.0
@@ -173,28 +187,65 @@ def tono(muestras: np.ndarray):
     bloques = senal[: n * 320].reshape(n, 320)
     ancho = min(15, n)
     inicio = int(np.argmax(np.convolve(np.sqrt(np.mean(bloques ** 2, axis=1)), np.ones(ancho), mode="valid")))
-    trozo = senal[inicio * 320 : (inicio + ancho) * 320]
-    trozo -= trozo.mean()
-    if np.max(np.abs(trozo)) < 200:
+    centro = (inicio + ancho // 2) * 320
+    medidas = []
+    for pos in range(max(0, centro - 4800), min(len(senal) - 1024, centro + 4800), 320):
+        hercio = _f0(senal[pos : pos + 1024])
+        if hercio:
+            medidas.append(hercio)
+    if len(medidas) < 3:
         return None
-    espectro = np.fft.rfft(trozo, n=len(trozo) * 2)
-    parecido = np.fft.irfft(espectro * np.conjugate(espectro))[: len(trozo)]
-    desde, hasta = HZ // 400, min(HZ // 70, len(parecido) - 1)
-    if parecido[0] <= 0 or hasta <= desde:
+    orden = np.sort(np.asarray(medidas, dtype="float64"))
+    medio = float(orden[len(orden) // 2])
+    cents = np.abs(1200 * np.log2(orden / medio))
+    if float(np.median(cents)) > 80:
         return None
-    periodo = desde + int(np.argmax(parecido[desde:hasta]))
-    if parecido[periodo] < 0.3 * parecido[0]:
+    return medio
+def _f0(trozo: np.ndarray):
+    x = trozo - trozo.mean()
+    if float(np.max(np.abs(x))) < 200:
+        return None
+    ancho = len(x)
+    desde, hasta = HZ // 400, min(HZ // 70, ancho // 2 - 1)
+    if hasta <= desde:
+        return None
+    dif = np.empty(hasta + 2, dtype="float64")
+    dif[0] = 0.0
+    for tau in range(1, hasta + 2):
+        resta = x[: ancho - tau] - x[tau:]
+        dif[tau] = float(np.dot(resta, resta))
+    suma = np.cumsum(dif)
+    norma = np.ones_like(dif)
+    norma[1:] = dif[1:] * np.arange(1, len(dif)) / np.maximum(suma[1:], 1e-9)
+    periodo = None
+    for tau in range(desde, hasta):
+        if norma[tau] < 0.15 and norma[tau] <= norma[tau + 1]:
+            periodo = tau
+            break
+    if periodo is None:
+        periodo = desde + int(np.argmin(norma[desde:hasta]))
+        if norma[periodo] > 0.30:
+            return None
+    izq, centro, der = norma[periodo - 1], norma[periodo], norma[periodo + 1]
+    curva = izq - 2 * centro + der
+    if curva != 0:
+        periodo += float(np.clip(0.5 * (izq - der) / curva, -0.5, 0.5))
+    if periodo <= 0:
         return None
     return float(HZ / periodo)
 def hablante(frecuencia, voces: list) -> int | None:
     if not frecuencia:
         return None
+    mejor, distancia = None, 4.5
     for i, voz in enumerate(voces):
-        if abs(12 * np.log2(frecuencia / voz)) < 5:
-            voces[i] = voz * 0.85 + frecuencia * 0.15
-            return i
-    voces.append(frecuencia)
-    return len(voces) - 1
+        semitonos = abs(12 * np.log2(frecuencia / voz))
+        if semitonos < distancia:
+            mejor, distancia = i, semitonos
+    if mejor is None:
+        voces.append(float(frecuencia))
+        return len(voces) - 1
+    voces[mejor] = voces[mejor] * 0.9 + float(frecuencia) * 0.1
+    return mejor
 def niveles(audio: np.ndarray) -> tuple[int, float, float]:
     if len(audio) == 0:
         return 0, 0.0, -120.0
@@ -277,23 +328,31 @@ def cargar_reconocedor(_idioma: str | None = None) -> WhisperModel:
     except Exception as error:
         log.warning("MPS no disponible (%s). Uso la CPU.", error)
         return WhisperModel("medium", device="cpu", compute_type="int8")
-def transcribir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None) -> tuple[str, str, float]:
+def fragmento_util(silencio: float, logprob: float, pico: int) -> bool:
+    if logprob < -1.0:
+        return False
+    return not (silencio > 0.6 and pico < 1500)
+def transcribir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None, pista: str = "") -> tuple[str, str, float]:
     if len(muestras) < HZ // 5 or int(np.max(np.abs(muestras))) < 80:
         log.info("Audio vacío o en silencio")
         return "", "", 0.0
-    texto, detectado, prob, flojo = oir(modelo, muestras, idioma, 1)
+    texto, detectado, prob, flojo = oir(modelo, muestras, idioma, 1, pista)
     if flojo:
         log.info("Poca confianza. Vuelvo a leer la misma frase.")
-        texto, detectado, prob, _ = oir(modelo, muestras, idioma, 5)
+        texto, detectado, prob, _ = oir(modelo, muestras, idioma, 5, pista)
     return texto, detectado, prob
-def oir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None, beam: int) -> tuple[str, str, float, bool]:
+def oir(modelo: WhisperModel, muestras: np.ndarray, idioma: str | None, beam: int, pista: str = "") -> tuple[str, str, float, bool]:
+    pico = int(np.max(np.abs(muestras))) if len(muestras) else 0
     kwargs = {"language": idioma, "vad_filter": True, "vad_parameters": {"threshold": 0.35, "min_silence_duration_ms": 300, "speech_pad_ms": 400}, "beam_size": beam, "condition_on_previous_text": False}
-    if idioma in PISTAS:
-        kwargs["initial_prompt"] = PISTAS[idioma]
+    aviso = PISTAS.get(idioma or "", "")
+    if pista:
+        aviso = f"{aviso} {pista}".strip()
+    if aviso:
+        kwargs["initial_prompt"] = aviso[-180:]
     segmentos, info = modelo.transcribe(muestras.astype("float32") / 32768, **kwargs)
     partes = []
     for segmento in segmentos:
-        if segmento.no_speech_prob > 0.6 or segmento.avg_logprob < -1.0:
+        if not fragmento_util(segmento.no_speech_prob, segmento.avg_logprob, pico):
             log.info("Descarto un fragmento poco fiable (silencio %.2f, log %.2f)", segmento.no_speech_prob, segmento.avg_logprob)
             continue
         if segmento.text.strip():
@@ -304,8 +363,36 @@ def valido(texto: str) -> bool:
     return sum(c.isalpha() for c in texto) >= 2
 def idioma_fiable(forzado: bool, probabilidad: float) -> bool:
     return forzado or probabilidad >= 0.6
-def decir(texto: str, idioma: str) -> None:
+def clasificar(linea: str) -> tuple[str, str]:
+    texto = linea.strip().lower()
+    if texto in ORDENES:
+        return ORDENES[texto], ""
+    partes = texto.split()
+    if len(partes) == 2 and partes[0] in ("hablo", "oigo"):
+        codigo = NOMBRES.get(partes[1], partes[1])
+        if codigo in VOCES:
+            return "hablo", codigo
+    if len(partes) == 2 and partes[0] == "a":
+        codigo = NOMBRES.get(partes[1], partes[1])
+        if codigo in VOCES:
+            return "destino", codigo
+    return "", ""
+def copiar(texto: str) -> None:
+    try:
+        subprocess.run(["pbcopy"], input=texto.encode(), check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        log.warning("No se ha podido copiar: %s", error)
+def apuntar(original: str, traduccion: str) -> None:
+    ruta = Path(__file__).with_name("conversacion.txt")
+    vacio = not ruta.exists() or ruta.stat().st_size == 0
+    with ruta.open("a", encoding="utf-8") as archivo:
+        if vacio:
+            archivo.write(time.strftime("%Y-%m-%d %H:%M") + "\n\n")
+        archivo.write(f"{original}\n{traduccion}\n\n")
+def decir(texto: str, idioma: str, ritmo: int | None = None) -> None:
     comando = ["say"]
+    if ritmo:
+        comando += ["-r", str(ritmo)]
     if idioma in VOCES:
         comando += ["-v", VOCES[idioma]]
     comando.append(texto)
@@ -334,6 +421,25 @@ def main() -> None:
     voces: list = []
     quien = 0
     ultimo = ""
+    pausa = False
+    mudo = False
+    ritmo = None
+    ultima = ""
+    mandos: queue.Queue[tuple[str, str]] = queue.Queue()
+
+    def leer_ordenes() -> None:
+        while True:
+            try:
+                linea = input()
+            except (EOFError, KeyboardInterrupt):
+                return
+            clave, extra = clasificar(linea)
+            if clave:
+                mandos.put((clave, extra))
+            elif linea.strip():
+                print("No conozco esa orden. Escribe ayuda.")
+
+    threading.Thread(target=leer_ordenes, daemon=True).start()
     bloques: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
     with abrir_micro(bloques):
         calibracion = grabar(bloques, 0.5)
@@ -348,12 +454,75 @@ def main() -> None:
         if rms < 5:
             print("El micrófono no recibe señal.")
         print("Habla cuando quieras.")
+        print(AYUDA)
+        print("Guardo lo dicho en conversacion.txt.")
         frases = Frases(alto, bajo)
         avisado = False
         while True:
+            while True:
+                try:
+                    clave, extra = mandos.get_nowait()
+                except queue.Empty:
+                    break
+                if clave == "repite":
+                    if ultima:
+                        decir(ultima, destino, ritmo)
+                    else:
+                        print("Todavía no hay una frase.")
+                elif clave == "original":
+                    if ultimo:
+                        decir(ultimo, origen if origen != "auto" else "es", ritmo)
+                    else:
+                        print("Todavía no hay una frase.")
+                elif clave == "cambia":
+                    if origen == "auto":
+                        print("Para cambiar el sentido, elige el idioma al empezar.")
+                    else:
+                        origen, destino = destino, origen
+                        idioma = origen
+                        vaciar(bloques)
+                        print(f"Ahora hablas {origen} y traduzco a {destino}.")
+                elif clave == "hablo":
+                    origen, idioma = extra, extra
+                    vaciar(bloques)
+                    print(f"Ahora te oigo en {origen}.")
+                elif clave == "destino":
+                    destino = extra
+                    print(f"Ahora traduzco a {destino}.")
+                elif clave == "pausa":
+                    pausa = True
+                    print("En pausa. Escribe sigue para volver a oír.")
+                elif clave == "sigue":
+                    pausa = False
+                    vaciar(bloques)
+                    print("Vuelvo a escuchar.")
+                elif clave == "mudo":
+                    mudo = True
+                    print("Solo escribo. Escribe voz para oírlo.")
+                elif clave == "voz":
+                    mudo = False
+                    print("Vuelvo a hablar.")
+                elif clave == "copia":
+                    if ultima:
+                        copiar(ultima)
+                        print("Copiado.")
+                    else:
+                        print("Todavía no hay una frase.")
+                elif clave == "deprisa":
+                    ritmo = min(240, (ritmo or 175) + 25)
+                    print(f"Hablo más rápido ({ritmo}).")
+                elif clave == "despacio":
+                    ritmo = max(120, (ritmo or 175) - 25)
+                    print(f"Hablo más despacio ({ritmo}).")
+                elif clave == "guarda":
+                    print("La conversación está en conversacion.txt.")
+                elif clave == "ayuda":
+                    print(AYUDA)
             try:
                 crudo = bloques.get(timeout=0.5)
             except queue.Empty:
+                continue
+            if pausa:
                 continue
             pico_bloque, _, _ = niveles(crudo)
             if pico_bloque > 0 and pico_bloque * ganancia > 20000:
@@ -369,7 +538,7 @@ def main() -> None:
             if audio is None:
                 continue
             pico, _, _ = niveles(audio)
-            texto, detectado, prob = transcribir(modelo, audio, idioma)
+            texto, detectado, prob = transcribir(modelo, audio, idioma, ultimo)
             if not idioma_fiable(idioma is not None, prob):
                 log.info("Idioma inseguro: %s %.0f%%", detectado, prob * 100)
                 print("No distingo el idioma. Elige el idioma al empezar.")
@@ -396,7 +565,10 @@ def main() -> None:
                 continue
             if salida != texto:
                 print(f"{color}{salida}\033[0m", flush=True)
-            decir(salida, destino)
+            ultima = salida
+            apuntar(texto, salida)
+            if not mudo:
+                decir(salida, destino, ritmo)
             time.sleep(0.05)
             vaciar(bloques)
 if __name__ == "__main__":
